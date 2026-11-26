@@ -93,7 +93,24 @@ class TestContractFieldsAreExactlyAsWritten:
     #: ``max_buttons`` and ``max_quick_replies`` independently on a platform
     #: that can show only one of them produced a message whose extra options the
     #: adapter could only drop, unnumbered and unreachable.
-    RENDERING_FIELDS = {"interaction_is_exclusive"}
+    #:
+    #: ``max_quick_reply_description_len`` is the same kind of field: whether a
+    #: platform has a place for a quick reply's second line, which decides if the
+    #: renderer keeps it on the reply or folds it into the text.
+    #:
+    #: ``max_header_footer_len`` likewise: whether a platform can set a line apart
+    #: above or below the message, which decides if the renderer keeps it or folds
+    #: it into the text. ``max_buttons_text_len`` is the room a folded one has beside
+    #: buttons, and ``max_list_label_len`` how much of a list's caption is shown.
+    RENDERING_FIELDS = {
+        "interaction_is_exclusive",
+        "max_quick_reply_description_len",
+        "max_described_label_len",
+        "max_header_footer_len",
+        "max_buttons_text_len",
+        "max_list_text_len",
+        "max_list_label_len",
+    }
 
     #: Also beyond §6.1, added by issue #23. ``counts_segments`` says a message on
     #: this platform is billed by GSM 03.38 segment, which the two composers that
@@ -106,6 +123,31 @@ class TestContractFieldsAreExactlyAsWritten:
     def test_capabilities_carries_every_spec_6_1_flag(self) -> None:
         fields = {f.name for f in dataclasses.fields(Capabilities)}
         assert fields == (self.SPEC_6_1_FLAGS | self.MEDIA_CEILING_FIELDS | self.RENDERING_FIELDS | self.BILLING_FIELDS)
+
+    def test_a_description_room_is_published_only_for_a_platform_that_shows_quick_replies(self) -> None:
+        """Room for a second line under a reply that cannot exist is a number nobody reads."""
+        for platform in Platform.values:
+            capabilities = capabilities_for(platform)
+            if capabilities.max_quick_reply_description_len:
+                assert capabilities.quick_replies, f"{platform} has room for a description and no replies"
+            if capabilities.max_described_label_len:
+                assert capabilities.max_quick_reply_description_len, (
+                    f"{platform} limits a label that has no description"
+                )
+
+    def test_a_header_room_is_published_only_for_a_platform_with_controls_to_hang_it_on(self) -> None:
+        """A header sits with a button or a quick reply, so room without either is a number nobody reads."""
+        for platform in Platform.values:
+            capabilities = capabilities_for(platform)
+            if capabilities.max_header_footer_len:
+                assert capabilities.buttons or capabilities.quick_replies, platform
+
+    def test_a_number_about_a_control_is_published_only_for_a_platform_that_has_it(self) -> None:
+        for platform in Platform.values:
+            capabilities = capabilities_for(platform)
+            assert capabilities.buttons or not capabilities.max_buttons_text_len, platform
+            assert capabilities.quick_replies or not capabilities.max_list_label_len, platform
+            assert capabilities.quick_replies or not capabilities.max_list_text_len, platform
 
     def test_only_a_segment_billed_platform_declares_it(self) -> None:
         """SPEC §6.6 names one: SMS. A second would need its own §6 subsection."""

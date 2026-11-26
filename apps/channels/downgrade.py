@@ -28,7 +28,7 @@ before cards downgrade, cards before media, media before buttons, buttons before
 the length cap — because every step can create work for the next.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from apps.channels.capabilities import Capabilities
 from apps.channels.events import (
@@ -46,6 +46,10 @@ __all__ = ["DowngradeResult", "downgrade", "split_text"]
 
 #: How a numbered option reads. SPEC §6.1 fixes the wording.
 NUMBERED_OPTION = "Reply {number} for {label}"
+
+#: How a quick reply's description reads once folded into the text. A numbered
+#: option that has one ends in the same dash.
+DESCRIBED_OPTION = "{label} — {description}"
 
 #: How a URL button reads once inlined into the text.
 INLINE_URL = "{label}: {url}"
@@ -92,6 +96,21 @@ class _Pending:
         return not (self.blocks or self.buttons or self.quick_replies or self.trailer)
 
 
+def _joined(*paragraphs: str) -> str:
+    """Paragraphs as one text, without a blank line for one that says nothing."""
+    return "\n\n".join(text for text in paragraphs if text.strip())
+
+
+def _says(control: Button | QuickReply) -> str:
+    """What a control shows: its label, or its id. "" for a label of spaces, and such a control no platform shows."""
+    return (control.label or control.id).strip()
+
+
+def _named(control: Button | QuickReply) -> str:
+    """How a numbered option names a control: its label, or its id where the label says nothing."""
+    return control.label.strip() or control.id
+
+
 def downgrade(outbound: OutboundMessage, capabilities: Capabilities) -> DowngradeResult:
     """Render ``outbound`` into what ``capabilities`` can carry."""
     state = _State(capabilities)
@@ -107,12 +126,7 @@ def downgrade(outbound: OutboundMessage, capabilities: Capabilities) -> Downgrad
 
     # 3. Text: numbering appended, then the length cap — in that order, because
     #    the numbering is text too.
-    return state.finish(
-        tag=outbound.tag,
-        template_ref=outbound.template_ref,
-        template_variables=outbound.template_variables,
-        node_id=outbound.node_id,
-    )
+    return state.finish(outbound)
 
 
 class _State:
@@ -215,9 +229,10 @@ class _State:
         self.notes.append(f"buttons: {len(overflow)} {reason}, appended to the text")
         for button in overflow:
             if button.is_url:
-                target.trailer.append(INLINE_URL.format(label=button.label, url=button.url))
+                label = button.label.strip()
+                target.trailer.append(INLINE_URL.format(label=label, url=button.url) if label else button.url)
             else:
-                target.trailer.append(self.number(button.id, button.label))
+                target.trailer.append(self.number(button.id, _named(button)))
 
     def resolve_quick_replies(self, quick_replies: tuple[QuickReply, ...], target: _Pending) -> None:
         """Same rule for quick replies: keep what fits, number the rest.
@@ -232,9 +247,20 @@ class _State:
         numbered them. Numbering them here is visible, reaches the contact, and
         keeps the reply mapping in ``numeric_replies`` where the waiting node
         can match it.
+
+        **A description goes where the platform can show it, or into the text.**
+        ``max_quick_reply_description_len`` is the room under the label (0 when
+        there is none, or when the label needs that line — see
+        :meth:`description_room`); a longer description is folded into the message
+        as ``Label — description`` and cleared from the reply, so no platform ever
+        clips an author's words. A numbered option carries its description on the
+        same line, which keeps the wording SPEC §6.1 fixes and keeps the numbering
+        a function of the replies alone — the send node recomputes it from here.
         """
         if not quick_replies:
             return
+        # A placeholder can render to spaces, and a blank line is not a description.
+        quick_replies = tuple(q if q.description.strip() else replace(q, description="") for q in quick_replies)
 
         exclusive = self.caps.interaction_is_exclusive and bool(target.buttons)
         supports = self.caps.quick_replies and self.caps.max_quick_replies > 0 and not exclusive
@@ -244,7 +270,17 @@ class _State:
         # once for the message), and the asymmetry would overfill the moment
         # anything else contributed quick replies.
         room = max(0, self.caps.max_quick_replies - len(target.quick_replies)) if supports else 0
-        target.quick_replies.extend(quick_replies[:room])
+        folded = 0
+        for item in quick_replies[:room]:
+            kept = item
+            if len(item.description) > self.description_room(item):
+                described = DESCRIBED_OPTION.format(label=item.label or item.id, description=item.description)
+                target.trailer.append(described if _says(item) else item.description)
+                kept = replace(item, description="")
+                folded += 1
+            target.quick_replies.append(kept)
+        if folded:
+            self.notes.append(f"quick replies: {folded} description(s) appended to the text")
         overflow = quick_replies[room:]
 
         if not overflow:
@@ -257,7 +293,19 @@ class _State:
             reason = f"over the {room}-reply limit"
         self.notes.append(f"quick replies: {len(overflow)} {reason}, appended to the text")
         for quick_reply in overflow:
-            target.trailer.append(self.number(quick_reply.id, quick_reply.label))
+            line = self.number(quick_reply.id, _named(quick_reply))
+            target.trailer.append(f"{line} — {quick_reply.description}" if quick_reply.description else line)
+
+    def description_room(self, item: QuickReply) -> int:
+        """How long this reply's description may be.
+
+        Nothing once its label needs the line, and nothing under a label no
+        platform will show.
+        """
+        longest = self.caps.max_described_label_len
+        if not _says(item) or (longest and len(item.label or item.id) > longest):
+            return 0
+        return self.caps.max_quick_reply_description_len
 
     def number(self, target_id: str, label: str) -> str:
         """Allocate the next reply number to ``target_id`` and return its line."""
@@ -267,37 +315,39 @@ class _State:
 
     # -- assembly -----------------------------------------------------------
 
-    def finish(
-        self,
-        *,
-        tag: str | None,
-        template_ref: str | None,
-        template_variables: tuple[tuple[str, str], ...] = (),
-        node_id: str = "",
-    ) -> DowngradeResult:
+    def finish(self, outbound: OutboundMessage) -> DowngradeResult:
         """Append trailers, apply the length cap, and freeze into messages.
 
-        Every field of the input that is not itself a downgrade decision has to
-        be copied onto each output message, because this rebuilds the dataclass
-        rather than mutating it — a field added to ``OutboundMessage`` and not
-        listed here is silently dropped on the send path, and only for platforms
-        that downgrade something. ``node_id`` is one such field: without it a
-        gallery's buttons would lose the node they came from and Telegram's
-        ``callback_data`` would fall back to the bare button id.
+        Each output is ``replace(outbound, ...)``, so **every field this renderer
+        does not decide for itself rides along**. This used to rebuild the
+        dataclass from a list of the fields to carry, and a field added to
+        ``OutboundMessage`` and not added to that list was silently dropped on the
+        send path — and only for platforms that downgrade something. ``node_id``
+        was one: without it a gallery's buttons lost the node they came from and
+        Telegram's ``callback_data`` fell back to the bare button id.
+
+        What is decided here is the content (blocks, buttons, quick replies);
+        ``list_label``, which only means something while a quick reply survives
+        to be opened from; and where the header and footer go
+        (:meth:`place_frame`).
         """
-        messages: list[OutboundMessage] = []
+        # Before the frame: the options go with the words they answer, and a header
+        # already folded in would be taken for those words.
         for pending in self.pending:
             self.append_trailer(pending)
+        carrier, header, footer = self.place_frame(outbound)
+        messages: list[OutboundMessage] = []
+        for pending in self.pending:
             blocks = self.apply_text_cap(pending.blocks)
             messages.append(
-                OutboundMessage(
+                replace(
+                    outbound,
                     blocks=tuple(blocks),
                     buttons=tuple(pending.buttons),
                     quick_replies=tuple(pending.quick_replies),
-                    tag=tag,
-                    template_ref=template_ref,
-                    template_variables=template_variables,
-                    node_id=node_id,
+                    list_label=outbound.list_label if pending.quick_replies else "",
+                    header=header if pending is carrier else "",
+                    footer=footer if pending is carrier else "",
                 )
             )
 
@@ -314,22 +364,117 @@ class _State:
             notes=tuple(self.notes),
         )
 
+    def place_frame(self, outbound: OutboundMessage) -> tuple[_Pending, str, str]:
+        """Decide where the header and the footer go, folding the ones that cannot stay.
+
+        ``(the message that carries them natively, its header, its footer)``.
+
+        A line stays a header or footer only on the **last** message, only while
+        that message has a control to sit with — one the platform will show — and
+        only if it fits the room the platform has (``max_header_footer_len``). A
+        header, on top of that, only where the message is one bubble: over several
+        it would sit on the last one, and it is the line above all of them.
+
+        Anything else is part of the text: the header ahead of the first message's,
+        the footer after the last message's — numbered options included, so it stays
+        the last thing read. Each line is judged on its own, and none is ever cut,
+        for the reason a description is not: keeping an author's words whole is this
+        renderer's job.
+
+        Both ends are found among the messages that will survive. A gallery card
+        with nothing in it is dropped further down, and a header folded into it
+        would go with it.
+        """
+        live = [pending for pending in self.pending if not pending.is_empty()] or [self.pending[-1]]
+        first, last = live[0], live[-1]
+        controls: list[Button | QuickReply] = [*last.buttons, *last.quick_replies]
+        room = self.caps.max_header_footer_len if any(_says(control) for control in controls) else 0
+        if any(_says(button) for button in last.buttons):
+            tight = self.caps.max_buttons_text_len
+        elif any(_says(reply) for reply in last.quick_replies):
+            tight = self.caps.max_list_text_len
+        else:
+            tight = 0
+        header = outbound.header if outbound.header.strip() else ""
+        footer = outbound.footer if outbound.footer.strip() else ""
+        # The footer first: what is left beside the text decides where the header goes.
+        footer_stays = len(footer) <= room
+        if footer and not footer_stays:
+            self.append(last, footer, tight, self.caps.max_text_len)
+        header_stays = len(header) <= room and first is last and self.is_one_bubble(last)
+        if header and not header_stays:
+            self.prepend(first, header, tight if first is last else 0, self.caps.max_text_len)
+            self.notes.append("header: added to the top of the text")
+        if footer and not footer_stays:
+            self.notes.append("footer: added to the end of the text")
+        return last, header if header_stays else "", footer if footer_stays else ""
+
+    def is_one_bubble(self, pending: _Pending) -> bool:
+        """Whether this message arrives as a single one: no more than one text, within the cap."""
+        blocks = pending.blocks
+        return not blocks or (
+            len(blocks) == 1 and isinstance(blocks[0], TextBlock) and len(blocks[0].text) <= self.caps.max_text_len
+        )
+
+    @staticmethod
+    def prepend(pending: _Pending, text: str, tight: int, cap: int) -> None:
+        """Put ``text`` at the top: in the leading text, or ahead of it as a block of its own.
+
+        Of its own ahead of media; where it is what would push the text over
+        ``tight``, the room beside the controls; and where the two are over ``cap``,
+        the platform's own, which splits from the start and so would move every
+        break in the text. A text already over ``tight`` alone is split from its
+        end whatever is ahead of it, and at the same place.
+
+        Measured on the first text, whichever text the controls end up beside:
+        sometimes a bubble more than needed, never a sentence split.
+        """
+        first = pending.blocks[0] if pending.blocks else None
+        if isinstance(first, TextBlock):
+            joined = _joined(text, first.text)
+            if len(joined) <= cap and not (tight and len(first.text) <= tight < len(joined)):
+                pending.blocks[0] = TextBlock(text=joined)
+                return
+        pending.blocks.insert(0, TextBlock(text=text))
+
+    @staticmethod
+    def append(pending: _Pending, text: str, tight: int, cap: int) -> None:
+        """Put ``text`` at the end: in the last text, or after it as a block of its own.
+
+        Of its own after media, and where the two are over ``tight``, the room
+        beside the controls, or over ``cap``: the controls go with this line, and the
+        sentence before it is not cut to make room for them.
+        """
+        last = pending.blocks[-1] if pending.blocks else None
+        if isinstance(last, TextBlock):
+            joined = _joined(last.text, text)
+            if len(joined) <= cap and (not tight or len(joined) <= tight):
+                pending.blocks[-1] = TextBlock(text=joined)
+                return
+        pending.blocks.append(TextBlock(text=text))
+
     @staticmethod
     def append_trailer(pending: _Pending) -> None:
-        """Put the numbered options at the end of the message's text."""
+        """Put the numbered options, inlined URLs and folded descriptions after the last words of the message.
+
+        In its last text, or after a picture whose caption is the last thing said —
+        the question, often, and the options answer it.
+        """
         if not pending.trailer:
             return
         trailer = "\n".join(pending.trailer)
+        pending.trailer = []
         for index in range(len(pending.blocks) - 1, -1, -1):
             block = pending.blocks[index]
             if isinstance(block, TextBlock):
-                pending.blocks[index] = TextBlock(text=f"{block.text}\n\n{trailer}")
-                pending.trailer = []
+                pending.blocks[index] = TextBlock(text=_joined(block.text, trailer))
+                return
+            if isinstance(block, MediaBlock) and block.caption.strip():
+                pending.blocks.insert(index + 1, TextBlock(text=trailer))
                 return
         # Nothing to append to — a media-only message, say. The options still
         # have to reach the contact, so they get a block of their own.
         pending.blocks.append(TextBlock(text=trailer))
-        pending.trailer = []
 
     def apply_text_cap(self, blocks: list[Block]) -> list[Block]:
         """Split over-long text on word boundaries (SPEC §6.1's max_text_len)."""

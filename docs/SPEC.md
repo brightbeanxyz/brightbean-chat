@@ -227,11 +227,13 @@ class Adapter:
 
 The engine renders one abstract `OutboundMessage`; the adapter downgrades unsupported blocks deterministically: gallery -> sequential image+text messages; buttons unsupported -> numbered options appended to text ("Reply 1 for ..."); card -> image + text + url in text.
 
+A quick reply may carry a `description` (a second line under its label), and a message a `list_label` (the caption of the control that opens the quick replies as a list), a `header` and a `footer`. A platform that has a place for one shows it there; every other platform gets a description, a header or a footer **in the text** — `Label — description` lines, the header ahead of the first message, the footer after the last (numbered options included) — rather than clipped. A header is set apart only on a message of one bubble, since over several it would be above the last and not above the message. A `list_label` is never text: it is shown where there is a control to show it on, and one that renders to nothing is `☰`. Numbered options follow the last words of the message, a picture's caption among them, and an option with a blank label is named by its id. `max_quick_reply_description_len` and `max_header_footer_len` in the capability table say how much room a platform has (0 for none) and `max_described_label_len` how long a label may be before it needs the description's room itself, `max_buttons_text_len` and `max_list_text_len` how much text fits beside buttons and beside a list (a header or footer that does not, or that would push the text over `max_text_len`, goes in a bubble of its own rather than split the author's sentence), `max_list_label_len` how much of a caption is shown, and the renderer never cuts an author's words to fit it.
+
 ### 6.2 Telegram (build first)
 
 - Bot API, token from BotFather stored on the connection. Webhook set via `setWebhook` with `secret_token`; verify the `X-Telegram-Bot-Api-Secret-Token` header equals `channel_connection.webhook_secret`.
 - Inbound: messages, callback queries (button presses), /start payloads (ref-URL equivalent: `t.me/<bot>?start=<ref>` maps to the Ref URL trigger).
-- Buttons: inline keyboards (callback_data carries `node_id:button_id`). Quick replies: reply keyboards.
+- Buttons: inline keyboards (callback_data carries `node_id:button_id`). Quick replies: reply keyboards — or, when the message sets a `list_label`, an inline list answered by id exactly like buttons (and, behind `TELEGRAM_RICH_LISTS`, a rich message). A flow written without `list_label` is sent as it always was.
 - No messaging window, proactive_send true (contact must have messaged the bot once; enforce opt_in on identity). Rate limits: ~1 msg/sec per chat, ~30/sec global; on HTTP 429 honor `retry_after` and reschedule.
 
 ### 6.3 Instagram
@@ -295,9 +297,9 @@ Meta verification GET (`hub.challenge`) must be supported on the same URLs.
 
 ### 7.2 Normalized schemas
 
-`NormalizedEvent`: type (message, postback, comment, story_mention, story_reply, referral, follow, delivery_status, opt_out), connection, platform_user_id, provider_event_id, timestamp, payload (text, attachments, button id, comment id, media ids, ref string).
+`NormalizedEvent`: type (message, postback, comment, story_mention, story_reply, referral, follow, delivery_status, opt_out), connection, platform_user_id, provider_event_id, timestamp, payload (text, attachments, button id, button label, comment id, media ids, ref string). The button label is what a pressed control said, where the platform tells us: it is shown in the thread and read by nothing that routes. A new adapter puts it there and never in `text`, which is matched as a typed answer.
 
-`OutboundMessage.body` json: `{ blocks: [ {type: text|image|audio|video|file|card|gallery, ...}, ], buttons: [...], quick_replies: [...], tag: null|HUMAN_AGENT|..., template_ref: null|id }`.
+`OutboundMessage.body` json: `{ blocks: [ {type: text|image|audio|video|file|card|gallery, ...}, ], buttons: [...], quick_replies: [ {id, label, description}, ... ], tag: null|HUMAN_AGENT|..., template_ref: null|id, list_label, header, footer }`. The last three keys, and `description`, are additive: a row written without them reads back as empty strings.
 
 ---
 
@@ -397,7 +399,7 @@ Comment trigger behavior: public reply and like are executed via the platform AP
 Every node: id, type, position, config. Handles listed are the sourceHandles the builder exposes.
 
 ### 11.1 send_message
-Config: blocks[] (text with placeholders; image/audio/video/file by media library id or URL; card {image, title, subtitle, url_button}; gallery = card list), buttons[] (id, label, action: url / postback-handle), quick_replies[] (id, label), followup {enabled, delay, unit} routes to `timeout`, retry_unmatched {enabled, max<=5, text}. Handles: default, btn:<id>..., qr:<id>..., timeout. Behavior: renders per capability flags; if buttons/QRs present -> Wait, else Continue(default).
+Config: blocks[] (text with placeholders; image/audio/video/file by media library id or URL; card {image, title, subtitle, url_button}; gallery = card list), buttons[] (id, label, action: url / postback-handle), quick_replies[] (id, label, description), list_label, header, footer, followup {enabled, delay, unit} routes to `timeout`, retry_unmatched {enabled, max<=5, text}. Handles: default, btn:<id>..., qr:<id>..., timeout. Behavior: renders per capability flags; if buttons/QRs present -> Wait, else Continue(default).
 
 ### 11.2 action
 Config: actions[] executed in order: add_tag(tag), remove_tag, set_field(field, value|placeholder), clear_field, subscribe_sequence(sequence), unsubscribe_sequence, open_conversation, close_conversation, assign_conversation(member), notify_members(member_ids, via: email, text template). Handles: default. Always Continue.
@@ -494,6 +496,8 @@ OpenAPI document at `/api/v1/openapi.json`; the human reference is served at
 - `POST /api/v1/messages` {contact_id, connection_id, body} (source=api, compliance applies)
 - `GET /api/v1/flows`, `GET /api/v1/tags`, `GET /api/v1/fields`
 - Rate limit 10 req/s per key (in-Postgres sliding window is fine at this scale).
+
+A separate **platform API** at `/api/platform/v1/` provisions tenants (organizations, users, workspaces, workspace keys) for the system that runs the installation. It authenticates with installation-level `bbp_` keys issued by management command and is written up in [`docs/api/platform-v1.md`](api/platform-v1.md). Invitations are not part of it.
 
 Outbound webhooks: HMAC-SHA256 signature header `X-BrightBean-Signature` over `<timestamp>.<raw body>` with the endpoint secret, with the timestamp repeated in `X-BrightBean-Timestamp`; retries via queue (same backoff), auto-disable after 100 consecutive failures with admin notification.
 

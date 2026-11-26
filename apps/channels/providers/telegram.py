@@ -54,6 +54,7 @@ failed call and never the path, and ``apps.common.logging`` scrubs the
 import hashlib
 import logging
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urljoin
@@ -142,6 +143,25 @@ MAX_TEXT_CHARS = _CAPABILITIES.max_text_len
 #: on :class:`~apps.channels.capabilities.Capabilities` — it is not something the
 #: flow builder warns about — so it is an adapter constant.
 MAX_CAPTION_CHARS = 1024
+
+#: What a rich message can show that a plain one cannot: a description under each
+#: quick reply, and a header and footer set apart from the text. The numbers are
+#: the schema's ceilings — the longest an author can write — and not Telegram's
+#: own, which are far higher, so with this row nothing of an author's is folded.
+#:
+#: A **copy** of the capability row with two numbers changed. The table in
+#: :mod:`apps.channels.capabilities` is data that other code reads — the send node
+#: recomputes its numbered options from it — and an adapter never patches it
+#: (ROADMAP contract 4). Neither number can move the numbering, which depends on
+#: the counts alone; a test holds the two tables to that.
+_RICH_CAPABILITIES: Capabilities = replace(
+    _CAPABILITIES,
+    max_quick_reply_description_len=200,
+    max_header_footer_len=200,
+)
+
+#: A rich list's header is a heading of this level (1 is the largest, 6 the smallest).
+RICH_HEADING_SIZE = 3
 
 #: ``callback_data`` is capped at 64 **bytes**, not characters.
 MAX_CALLBACK_DATA_BYTES = 64
@@ -442,7 +462,85 @@ def webhook_url() -> str:
 # ---------------------------------------------------------------------------
 
 
-def wire_calls(chat_id: str, message: OutboundMessage) -> list[tuple[str, dict[str, Any]]]:
+def _rich_lists_enabled() -> bool:
+    """Whether a list goes out as a rich message. A deployment switch, off by default.
+
+    Rich messages (Bot API 10.1, with buttons from 10.3) give a list a real
+    shape, but an app too old to render one shows a placeholder in its place and
+    that cannot be known from here — so the plain list, which every client shows,
+    is the default. Read only in this module, and at send time, for the reasons
+    ``settings.TELEGRAM_RICH_LISTS`` gives.
+    """
+    from django.conf import settings
+
+    return bool(getattr(settings, "TELEGRAM_RICH_LISTS", False))
+
+
+def _is_list(message: OutboundMessage) -> bool:
+    """Whether the author asked for the quick replies as a list. One check for both forms of it."""
+    return bool(message.quick_replies and message.list_label.strip())
+
+
+def _takes_rich_form(message: OutboundMessage) -> bool:
+    """Whether this is a list, and one a rich message can show in full.
+
+    The whole choice between the two forms, switch aside, and it is made before
+    anything is rendered: downgraded for the rich form, a message has its
+    descriptions, header and footer kept apart, and the plain form has no place
+    left to put them. So one option that cannot be a button sends the list plain,
+    where its description at least is in the text.
+    """
+    return _is_list(message) and all(
+        _label(item) and _callback_data(message.node_id, item.id) for item in message.quick_replies
+    )
+
+
+def _rich_list(
+    chat_id: str, message: OutboundMessage, calls: list[tuple[str, dict[str, Any]]]
+) -> list[tuple[str, dict[str, Any]]]:
+    """The message's last text and its quick replies as one rich message.
+
+    The last ``sendMessage`` is reclaimed as the body — the call
+    ``whatsapp._with_interactive`` makes for the same reason: the options belong
+    with the words they answer, not under something the rest of the message
+    scrolls past. A message that ends in media keeps it, and the list follows as
+    a message of its own.
+
+    The header and footer are set apart as a heading and a footer, because this
+    is the one place Telegram has for them. The options are an expandable block,
+    closed until opened, each a button that answers by id exactly as an inline
+    one does: ``callback_data`` is the same ``node_id:button_id`` from the same
+    function, so nothing downstream can tell the two apart. Buttons the message
+    also carries stay in an ordinary inline keyboard beneath.
+
+    Every option can be a button: :func:`_takes_rich_form` is asked first.
+    """
+    options: list[dict[str, Any]] = []
+    for item in message.quick_replies:
+        data = _callback_data(message.node_id, item.id)
+        label = _label(item)
+        if item.description:
+            options.append({"type": "paragraph", "text": [{"type": "bold", "text": label}, f" — {item.description}"]})
+        options.append({"type": "buttons", "buttons": [{"text": label, "callback_data": data}]})
+
+    body = str(calls.pop()[1]["text"]) if calls and calls[-1][0] == "sendMessage" else ""
+    blocks: list[dict[str, Any]] = []
+    if message.header:
+        blocks.append({"type": "heading", "text": message.header, "size": RICH_HEADING_SIZE})
+    if body:
+        blocks.append({"type": "paragraph", "text": body})
+    blocks.append({"type": "details", "summary": message.list_label, "blocks": options})
+    if message.footer:
+        blocks.append({"type": "footer", "text": message.footer})
+
+    payload: dict[str, Any] = {"chat_id": chat_id, "rich_message": {"blocks": blocks}}
+    rows = [row for row in (_inline_button(item, message.node_id) for item in message.buttons) if row]
+    if rows:
+        payload["reply_markup"] = {"inline_keyboard": [[row] for row in rows]}
+    return [*calls, ("sendRichMessage", payload)]
+
+
+def wire_calls(chat_id: str, message: OutboundMessage, *, rich: bool = False) -> list[tuple[str, dict[str, Any]]]:
     """``(method, payload)`` pairs for one already-downgraded message.
 
     Pure: no HTTP, no database, no clock. That is what lets the send-payload
@@ -453,10 +551,22 @@ def wire_calls(chat_id: str, message: OutboundMessage) -> list[tuple[str, dict[s
     :func:`apps.channels.downgrade.downgrade` already, so cards and galleries
     are gone and text is within the 4096 cap. The card/gallery branches below
     are a backstop for a caller that skipped that step, not a second renderer.
+
+    ``rich`` sends a list — quick replies the author asked to show as one — as a
+    rich message instead (see :func:`_rich_list`). It is a parameter rather than a
+    setting read here because this function is pure, and a caller that wants the
+    rich form has to have downgraded with :data:`_RICH_CAPABILITIES` too, which
+    is why :meth:`TelegramAdapter.send` decides both at once.
     """
     calls: list[tuple[str, dict[str, Any]]] = []
     for block in message.blocks:
         calls.extend(_block_calls(chat_id, block))
+    if rich and _takes_rich_form(message):
+        # A header, a footer and descriptions are something to say, though they
+        # are not blocks here: the plain form of this message has them as text.
+        said = message.header or message.footer or any(q.description for q in message.quick_replies)
+        if calls or said:
+            return _rich_list(chat_id, message, calls)
     if not calls:
         return []
 
@@ -538,10 +648,13 @@ def _reply_markup(message: OutboundMessage) -> dict[str, Any] | None:
     alongside them are folded into the same inline keyboard rather than dropped
     — a :class:`~apps.channels.events.QuickReply` comes back as
     ``EventPayload.button_id`` exactly like a postback button does, so the
-    semantics survive the change of clothes. Quick replies **alone** get the
-    one-time reply keyboard SPEC §6.2 asks for.
+    semantics survive the change of clothes. So do quick replies on a message
+    that asked for a list (``list_label``): they come back by id, which a typed
+    label never can, and that is what the author asked for. Quick replies
+    **alone** get the one-time reply keyboard SPEC §6.2 asks for — which is what
+    every message written before ``list_label`` existed still gets, unchanged.
     """
-    if message.buttons:
+    if message.buttons or _is_list(message):
         rows = [row for row in (_inline_button(item, message.node_id) for item in _pressable(message)) if row]
         return {"inline_keyboard": [[row] for row in rows]} if rows else None
     if message.quick_replies:
@@ -557,7 +670,7 @@ def _pressable(message: OutboundMessage) -> list[Button]:
     extra = [Button(id=item.id, label=item.label) for item in message.quick_replies]
     if extra:
         logger.debug(
-            "Telegram: %s quick repl(ies) sent as inline buttons because the message also has buttons.",
+            "Telegram: %s quick repl(ies) sent as inline buttons: the message also has buttons or asked for a list.",
             len(extra),
         )
     return [*message.buttons, *extra]
@@ -598,6 +711,12 @@ def _callback_data(node_id: str, button_id: str) -> str | None:
     matches a press on the button id against the *waiting* node's handles, and a
     contact has one live execution — while the button id has to survive.
 
+    A colon-free id that still does not fit with the separator goes **bare**:
+    the schema allows 64 characters, ``":"`` plus 64 is 65 bytes, and without the
+    separator the id still decodes to itself — :func:`_button_id` takes a string
+    with no colon whole. An id *with* a colon cannot take that way out, because
+    bare it would decode as whatever follows the colon.
+
     None means the button cannot be represented and is left out of the keyboard
     entirely, which is visible, rather than sent with a payload Telegram would
     reject or that would come back unmatchable.
@@ -611,6 +730,9 @@ def _callback_data(node_id: str, button_id: str) -> str | None:
     if len(bare.encode("utf-8")) <= MAX_CALLBACK_DATA_BYTES:
         logger.debug("Telegram: callback_data for %r dropped its node prefix to fit 64 bytes.", button_id)
         return bare
+    if ":" not in button_id and len(button_id.encode("utf-8")) <= MAX_CALLBACK_DATA_BYTES:
+        logger.debug("Telegram: callback_data for %r is the bare id: even the separator would not fit.", button_id)
+        return button_id
     logger.warning(
         "Telegram: button id is over %s bytes and cannot be sent as callback_data; "
         "the button was left out of the keyboard.",
@@ -804,6 +926,28 @@ def _location_text(location: Any) -> str:
     return f"Shared a location: {latitude}, {longitude}"
 
 
+def _pressed_label(message: dict[str, Any], data: str) -> str:
+    """The label of the inline button that carried ``data``, or "".
+
+    A press arrives as ``callback_data`` and no words: Telegram does not say what
+    the button read. The words are on the message the button belonged to —
+    ``callback_query.message.reply_markup`` — so that is where the inbox's "what
+    did they press" comes from.
+
+    Every level below the message is a stranger's JSON, so every level is checked:
+    it may carry no keyboard, and a hostile payload may put the wrong type
+    anywhere. All of it means "no label", never an exception — one odd press must
+    not cost the delivery (SECURITY-BASELINE §2).
+    """
+    markup = message.get("reply_markup")
+    rows = markup.get("inline_keyboard") if isinstance(markup, dict) else None
+    for row in rows if isinstance(rows, list) else ():
+        for button in row if isinstance(row, list) else ():
+            if isinstance(button, dict) and button.get("callback_data") == data:
+                return _text(button.get("text"), MAX_EXTRA_CHARS)
+    return ""
+
+
 def _button_id(data: str) -> str:
     """The button half of ``callback_data``.
 
@@ -955,8 +1099,9 @@ class TelegramAdapter(Adapter):
         # Bounded by what we could ever have sent: anything longer was not
         # produced by _callback_data and will not match a handle either way.
         data = _text(query.get("data"), MAX_CALLBACK_DATA_BYTES)
-        source_message = query.get("message")
-        chat_id = _private_chat_id(source_message.get("chat") if isinstance(source_message, dict) else None)
+        raw_message = query.get("message")
+        source_message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
+        chat_id = _private_chat_id(source_message.get("chat"))
         if not chat_id or not data:
             # No fallback to ``callback_query.from``. That is a User rather than
             # a Chat and carries no ``type``, so it cannot be checked against
@@ -975,9 +1120,10 @@ class TelegramAdapter(Adapter):
                 connection=connection,
                 platform_user_id=chat_id,
                 provider_event_id=provider_event_id,
-                timestamp=_timestamp(source_message.get("date") if isinstance(source_message, dict) else None),
+                timestamp=_timestamp(source_message.get("date")),
                 payload=EventPayload(
                     button_id=_button_id(data),
+                    button_label=_pressed_label(source_message, data),
                     extra={**_sender_extra(query.get("from"), None), "callback_data": data},
                 ),
                 raw=raw,
@@ -1046,10 +1192,15 @@ class TelegramAdapter(Adapter):
             return SendResult(status=SendStatus.FAILED, error="no_chat_id")
 
         token = bot_token(connection)
-        rendered = downgrade(outbound, self.capabilities)
+        # Decided once, for the whole send: the rich form needs the renderer to
+        # keep descriptions, headers and footers as they are, so the switch picks
+        # the capability row as well as the wire shape. A message the rich form
+        # cannot show in full takes neither, whatever the switch says.
+        rich = _rich_lists_enabled() and _takes_rich_form(outbound)
+        rendered = downgrade(outbound, _RICH_CAPABILITIES if rich else self.capabilities)
         calls: list[tuple[str, dict[str, Any]]] = []
         for message in rendered.messages:
-            calls.extend(wire_calls(chat_id, message))
+            calls.extend(wire_calls(chat_id, message, rich=rich))
         if not calls:
             # Nothing sendable survived. Reported rather than silently counted
             # as sent, so contract 1's message row says what happened.

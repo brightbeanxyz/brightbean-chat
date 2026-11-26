@@ -124,10 +124,13 @@ Buttons become an **inline keyboard**, one button per row. A postback button's
 even for a message with no node behind it — an inbox reply or an API send
 encodes as `:button_id` — so the decoding is unambiguous whatever a button id
 contains. When the two ids together exceed 64 bytes the node id is dropped,
-because the button id is the half the engine matches on. Quick replies alone become a **one-time reply keyboard**; when a
-message has both, the quick replies join the inline keyboard, since Telegram
-allows only one `reply_markup` per message and a quick reply comes back as a
-`button_id` either way.
+because the button id is the half the engine matches on. A colon-free id that
+would still not fit with the separator (the schema allows 64 characters, and
+`:` plus 64 is 65 bytes) is sent bare, which `_button_id` reads back as itself.
+Quick replies alone become a **one-time reply keyboard**; when a message has
+both, the quick replies join the inline keyboard, since Telegram allows only one
+`reply_markup` per message and a quick reply comes back as a `button_id` either
+way.
 
 Buttons beyond the tenth are appended to the text as numbered options ("Reply 1
 for ..."), and the number is matchable: the sending node records the same
@@ -148,6 +151,51 @@ message row, which is a decision for every adapter rather than this one.
 Media is addressed by URL or by `file_id` in the same field — Telegram accepts
 both. A media-library asset arrives as its signed delivery URL, minted upstream
 at send time.
+
+### Lists, headers and footers
+
+A quick reply can carry a **description**, and a message can carry a **list
+caption**, a **header** and a **footer** — the same fields WhatsApp's interactive
+lists use, so one flow reads the same on both.
+
+- **A list** is quick replies on a message that sets a list caption. They are sent
+  as an inline keyboard and answered by id, exactly like buttons, instead of as a
+  reply keyboard whose answer is the label as typed text. A message **without** a
+  list caption is sent as it always was, byte for byte, so nothing already running
+  changes shape. Telegram has no control to open a list, so the caption itself is
+  not shown in the plain form.
+- **Descriptions, header and footer** have no place of their own in a plain
+  message, so they are part of its text: `Label — description` lines under the
+  message, the header ahead of it and the footer after it (after any numbered
+  options). They are never cut; a long one makes a longer message, which the usual
+  4096-character split handles.
+- **In the inbox** a press shows the label it carried, with the id the flow matched
+  on beside it. The label is for people only: it is stored with the message and never offered
+  to the flow engine, which matches on the id (a typed answer is matched by its
+  words, and a label that looked like one could answer a question it was never for).
+
+A press on a list answers with a `postback`, not a message, so keyword triggers,
+the default reply and inbox rules do not see it — the same as a button.
+
+### Rich lists (off by default)
+
+`TELEGRAM_RICH_LISTS=true` sends a list as a **rich message** (Bot API 10.1; `blocks`
+from 10.2, buttons from 10.3) instead: the header as a heading, the options in an expandable
+block under the list caption — each with its description and a button — and the
+footer as a footer. Buttons the message also has stay in an inline keyboard beneath.
+Each option answers with the same `callback_data` as the plain form.
+
+It is off because an app too old to render a rich message shows a placeholder in its
+place, and a bot cannot tell which of its contacts have such an app. If Telegram
+refuses the rich form the send **fails** — the flow follows `default` and the reason
+is on the message — rather than being quietly resent another way. Only messages that
+set a list caption are affected, and a list with an option that cannot be a button (a
+label that renders to nothing, say) is sent in the plain form from the start, where
+its description, header and footer are text.
+
+Not yet checked against a live bot: how old clients render it, and whether the
+message comes back with a press on it (which is where the inbox gets a press's
+label). Try it on a test bot before turning it on.
 
 ## Rate limits
 

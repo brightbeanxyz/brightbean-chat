@@ -166,10 +166,12 @@ MAX_BUTTON_TITLE_CHARS = 20
 MAX_ROW_TITLE_CHARS = 24
 MAX_ROW_DESCRIPTION_CHARS = 72
 MAX_LIST_BUTTON_CHARS = 20
+MAX_SECTION_TITLE_CHARS = 24
 MAX_REPLY_ID_CHARS = 256
 
 #: What the list's own opener button says. Meta requires one and gives it no
-#: default; this is the label a contact taps to see the rows.
+#: default; this is the label a contact taps to see the rows. It is what the
+#: opener says when the author gave ``OutboundMessage.list_label`` nothing.
 LIST_BUTTON_LABEL = "Choose"
 
 #: What an interactive message says when the author gave it no text of its own.
@@ -561,15 +563,22 @@ def _interactive_action(message: OutboundMessage) -> dict[str, Any] | None:
                 len(rows),
                 _CAPABILITIES.max_buttons,
             )
-        return {"type": "button", "action": {"buttons": rows[: _CAPABILITIES.max_buttons]}} if rows else None
+        if not rows:
+            return None
+        return {"type": "button", **_frame(message), "action": {"buttons": rows[: _CAPABILITIES.max_buttons]}}
     if message.quick_replies:
         rows = [row for row in (_list_row(item) for item in message.quick_replies) if row]
         rows = rows[: _CAPABILITIES.max_quick_replies]
         if not rows:
             return None
+        caption = _list_caption(message.list_label)
         return {
             "type": "list",
-            "action": {"button": LIST_BUTTON_LABEL, "sections": [{"title": LIST_BUTTON_LABEL, "rows": rows}]},
+            **_frame(message),
+            "action": {
+                "button": caption[:MAX_LIST_BUTTON_CHARS].rstrip(),
+                "sections": [{"title": caption[:MAX_SECTION_TITLE_CHARS].rstrip(), "rows": rows}],
+            },
         }
     return None
 
@@ -583,6 +592,35 @@ def _pressable(message: OutboundMessage) -> list[Button]:
             len(extra),
         )
     return [*message.buttons, *extra]
+
+
+def _frame(message: OutboundMessage) -> dict[str, Any]:
+    """The ``header`` and ``footer`` an interactive message carries, if it has any.
+
+    Both are one line of text in Meta's reference, so whitespace — a line break
+    among it — is collapsed here. The renderer has already kept them to
+    ``max_header_footer_len`` (and folded the rest into the body), which
+    collapsing can only shorten.
+    """
+    frame: dict[str, Any] = {}
+    header = " ".join(message.header.split())
+    footer = " ".join(message.footer.split())
+    if header:
+        frame["header"] = {"type": "text", "text": header}
+    if footer:
+        frame["footer"] = {"text": footer}
+    return frame
+
+
+def _list_caption(label: str) -> str:
+    """What the list's opener says: the author's words on one line, else the default.
+
+    Meta takes no line break in a button caption and rejects the whole message
+    over 20 characters (24 for a section title), so the words are put on one line
+    here and clipped where they are used. Clipping a caption loses nothing a
+    contact needs — the rows are what they opened it for.
+    """
+    return " ".join((label or "").split()) or LIST_BUTTON_LABEL
 
 
 def _reply_button(button: Button) -> dict[str, Any] | None:
@@ -618,9 +656,11 @@ def _list_row(item: QuickReply) -> dict[str, Any] | None:
 
     The label is **shortened, not dropped**, when it is over the 24-character
     row limit: Meta rejects the whole message on an over-long title, so the
-    choice is a clipped option or no message at all. The full text goes in the
-    row's description, which WhatsApp shows underneath, so nothing an author
-    wrote is actually lost.
+    choice is a clipped option or no message at all. The full label goes in the
+    row's description, which WhatsApp shows underneath. The author's own
+    description is then in the body: the renderer put it there
+    (``max_described_label_len``), and a message that skipped the renderer loses
+    it here.
     """
     label = _label(item)
     if not label or not item.id:
@@ -633,8 +673,14 @@ def _list_row(item: QuickReply) -> dict[str, Any] | None:
         )
         return None
     row: dict[str, Any] = {"id": item.id, "title": label[:MAX_ROW_TITLE_CHARS]}
-    if len(label) > MAX_ROW_TITLE_CHARS:
-        row["description"] = label[:MAX_ROW_DESCRIPTION_CHARS]
+    # The row has one description slot and two claimants. The author's own is
+    # what it is for, on one line as every other caption here; a label too long for
+    # the title takes it instead, so the words clipped off the title are not lost,
+    # and the renderer has then put the description in the text
+    # (``max_described_label_len``).
+    detail = label if len(label) > MAX_ROW_TITLE_CHARS else " ".join(item.description.split())
+    if detail:
+        row["description"] = detail[:MAX_ROW_DESCRIPTION_CHARS]
     return row
 
 
@@ -668,11 +714,17 @@ def _with_interactive(to: str, payloads: list[dict[str, Any]], action: dict[str,
         body = str(payloads.pop()["text"]["body"])
 
     parts = split_text(body, MAX_INTERACTIVE_BODY_CHARS) if body else []
-    if len(parts) > 1:
-        # Everything but the tail goes back as ordinary text, keeping the order
-        # the author wrote it in.
-        payloads.extend(_text_payloads(to, "\n\n".join(parts[:-1])))
     tail = parts[-1] if parts else INTERACTIVE_BODY_FALLBACK
+    if len(parts) > 1:
+        # Everything but the tail goes back as ordinary text, as it was written:
+        # the parts are this limit's, and a break between them is not the author's.
+        # A header goes with it, being the line above the whole message.
+        head = body[: body.rindex(tail)].rstrip()
+        header = action.get("header")
+        if header:
+            head = f"{header['text']}\n\n{head}"
+            action = {key: value for key, value in action.items() if key != "header"}
+        payloads.extend(_text_payloads(to, head))
 
     payloads.append({**_envelope(to, "interactive"), "interactive": {**action, "body": {"text": tail}}})
     return payloads

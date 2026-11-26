@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from apps.channels.models import ChannelConnection
 
 __all__ = [
+    "DEFAULT_LIST_LABEL",
     "Button",
     "Card",
     "CardBlock",
@@ -88,7 +89,7 @@ class EventType(StrEnum):
 
 @dataclass(frozen=True)
 class EventPayload:
-    """SPEC §7.2's payload: "text, attachments, button id, comment id, media ids, ref string".
+    """SPEC §7.2's payload: "text, attachments, button id, button label, comment id, media ids, ref string".
 
     Every field is optional and defaulted. Webhook payloads are
     attacker-controlled (SECURITY-BASELINE §2), so an adapter that finds a
@@ -130,6 +131,18 @@ class EventPayload:
     #: Media that *does* need a credential goes in ``media_ids`` — see above.
     attachments: tuple[str, ...] = ()
     button_id: str = ""
+    #: What the pressed control *said* — the button's label, as the contact saw
+    #: it — for the platforms that tell us.
+    #:
+    #: **Display only, and deliberately not** ``text``. The engine takes ``text``
+    #: for a typed reply and matches it by its words
+    #: (``apps.flows.engine.waits._match_choice``), so a press that carries its
+    #: label there can answer a question it was never for: a stale "Yes" under an
+    #: earlier one, or the words a ``data_collection`` saves. (WhatsApp replies and
+    #: Meta quick replies predate this field and still do.) This field is read by
+    #: the inbox and by nothing that routes, which is also why
+    #: ``apps.flows.triggers`` does not carry it onto the queue.
+    button_label: str = ""
     comment_id: str = ""
     #: Opaque per-platform identifiers for media only a credentialed fetch can
     #: reach. Resolved on demand by :mod:`apps.channels.media`; see above.
@@ -218,6 +231,12 @@ class QuickReply:
 
     id: str
     label: str
+    #: A second line under the label, for a platform with a place to show one.
+    #: Where there is none — or the text is longer than the place takes —
+    #: ``apps.channels.downgrade`` folds it into the message as ``Label —
+    #: description``, so what an author wrote is never cut off by a platform's
+    #: clipping. Empty is the ordinary case and means "nothing to add".
+    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -264,6 +283,13 @@ class GalleryBlock:
 
 #: Anything that may appear in ``OutboundMessage.blocks``.
 type Block = TextBlock | MediaBlock | CardBlock | GalleryBlock
+
+
+#: What a list's caption says when its author's says nothing: they asked for a
+#: list (``OutboundMessage.list_label``), and a platform that shows a caption has
+#: to show something. A sign and not a word, because what language a contact
+#: reads is not known here.
+DEFAULT_LIST_LABEL = "☰"
 
 
 @dataclass(frozen=True)
@@ -347,6 +373,27 @@ class OutboundMessage:
     #: Set it *and* a ``TextBlock`` holding the plain-text equivalent: the blocks
     #: are what the inbox thread renders, and they should not be raw markup.
     html_body: str = ""
+    #: The caption of the control that opens the quick replies as a list, where
+    #: the platform has one. Setting it is also how an author **asks** for the
+    #: list: a platform that can show quick replies more than one way keeps its
+    #: usual one until the message says otherwise, so a flow written before this
+    #: field existed is sent exactly as it was.
+    #:
+    #: Only meaningful beside quick replies, and ``apps.channels.downgrade``
+    #: empties it on a message none survive on. Already rendered, like every
+    #: author string here: an adapter must never substitute into it again.
+    list_label: str = ""
+    #: A line above the message and a line under it, for a platform that sets them
+    #: apart from the text (WhatsApp's interactive messages do). Everywhere else
+    #: ``apps.channels.downgrade`` puts them *in* the text — the header ahead of the
+    #: first message, the footer after the last, numbered options included — so
+    #: they are never cut off and an adapter needs no branch for them.
+    #:
+    #: Already rendered, like every author string here. Cleared on every message
+    #: but the last, and on that one unless it still carries a control for them
+    #: to sit with.
+    header: str = ""
+    footer: str = ""
 
     def to_body(self) -> dict[str, Any]:
         """The SPEC §7.2 ``message.body`` json.
@@ -362,7 +409,9 @@ class OutboundMessage:
         return {
             "blocks": [_block_json(block) for block in self.blocks],
             "buttons": [_button_json(button) for button in self.buttons],
-            "quick_replies": [{"id": qr.id, "label": qr.label} for qr in self.quick_replies],
+            "quick_replies": [
+                {"id": qr.id, "label": qr.label, "description": qr.description} for qr in self.quick_replies
+            ],
             "tag": self.tag,
             "template_ref": self.template_ref,
             # As a list of two-element lists: json has no tuples, and a dict
@@ -372,6 +421,9 @@ class OutboundMessage:
             "subject": self.subject,
             "from_override": self.from_override,
             "html_body": self.html_body,
+            "list_label": self.list_label,
+            "header": self.header,
+            "footer": self.footer,
         }
 
 
