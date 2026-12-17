@@ -36,7 +36,7 @@ x-app-environment: &app-environment
   # Assembled from the parts below so the password exists in exactly one place.
   # Setting DATABASE_URL directly wins, for a deployment pointed at a managed
   # Postgres — the nested `:?` is evaluated only when this default is used.
-  DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-brightbean}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD — see deploy/env.prod.example}@postgres:5432/${POSTGRES_DB:-brightbean_chat}}
+  DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-brightbean}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD — see deploy/env.prod.example}@bbchat-db:5432/${POSTGRES_DB:-brightbean_chat}}
   SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY — generate one with `make prod-secrets`, see deploy/env.prod.example}
   ENCRYPTION_KEY_SALT: ${ENCRYPTION_KEY_SALT:?set ENCRYPTION_KEY_SALT — generate one with `make prod-secrets`, see deploy/env.prod.example}
   ALLOWED_HOSTS: ${ALLOWED_HOSTS:-${APP_DOMAIN:?set APP_DOMAIN to the hostname this deployment answers on, e.g. chat.example.com — see deploy/env.prod.example}}
@@ -85,6 +85,13 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD — generate one with `make prod-secrets`, see deploy/env.prod.example}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    # Unique DNS alias. `app` now also sits on Coolify's shared `coolify` network,
+    # where another stack's service called `postgres` can answer the bare name
+    # `postgres`. DATABASE_URL points at this alias instead.
+    networks:
+      default:
+        aliases:
+          - bbchat-db
     # Deliberately no `ports:`. Not even 127.0.0.1 — a loopback publish is still
     # reachable from every other container and from anything that can open an
     # SSH tunnel. Reach it with `docker compose exec postgres psql`; the backup
