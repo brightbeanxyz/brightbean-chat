@@ -77,7 +77,11 @@ x-app-service: &app-service
     - ALL
 
 services:
-  postgres:
+  # Named `bbchat-db`, not `postgres`: `app` also sits on Coolify's shared
+  # `coolify` network, where another stack's `postgres` could answer that bare
+  # name. A service name always resolves on every network the service joins, so
+  # this needs no alias block that Coolify might rewrite.
+  bbchat-db:
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-brightbean_chat}
@@ -85,13 +89,6 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD — generate one with `make prod-secrets`, see deploy/env.prod.example}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    # Unique DNS alias. `app` now also sits on Coolify's shared `coolify` network,
-    # where another stack's service called `postgres` can answer the bare name
-    # `postgres`. DATABASE_URL points at this alias instead.
-    networks:
-      default:
-        aliases:
-          - bbchat-db
     # Deliberately no `ports:`. Not even 127.0.0.1 — a loopback publish is still
     # reachable from every other container and from anything that can open an
     # SSH tunnel. Reach it with `docker compose exec postgres psql`; the backup
@@ -112,7 +109,7 @@ services:
     <<: *app-service
     command: ["python", "manage.py", "migrate", "--noinput"]
     depends_on:
-      postgres:
+      bbchat-db:
         condition: service_healthy
     # A one-shot. `restart: unless-stopped` here would loop the migration
     # forever once it succeeded and the container exited 0.
