@@ -134,6 +134,22 @@ services:
       - "2"
     expose:
       - "8000"
+    # Routing for Coolify's Traefik, declared here because Coolify did not inject
+    # labels for this service. Leave the Domain field for `app` EMPTY in Coolify,
+    # otherwise two routers claim the same hostname. The host comes from
+    # APP_DOMAIN (bare hostname, no scheme). `https` and `letsencrypt` are the
+    # entrypoint and cert resolver names of Coolify's default Traefik.
+    networks:
+      - default
+      - coolify
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=coolify
+      - traefik.http.routers.bbchat.entrypoints=https
+      - traefik.http.routers.bbchat.rule=Host(`${APP_DOMAIN}`)
+      - traefik.http.routers.bbchat.tls=true
+      - traefik.http.routers.bbchat.tls.certresolver=letsencrypt
+      - traefik.http.services.bbchat.loadbalancer.server.port=8000
     volumes:
       - media_data:/app/media
     depends_on:
@@ -187,3 +203,7 @@ services:
 volumes:
   postgres_data:
   media_data:
+
+networks:
+  coolify:
+    external: true
